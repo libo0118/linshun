@@ -2,28 +2,84 @@
 set -eu
 
 # LinShun cross-distro installer (Fedora 44, Debian 13, Ubuntu, Arch, etc.)
-# Installs the static musl binary + Antigravity plugin bundle cleanly in user space (no root required).
+# Local usage:
+#   ./install.sh
+# Remote one-command usage:
+#   curl -fsSL https://raw.githubusercontent.com/libo0118/linshun/main/install.sh | sh
 
-SCRIPT_DIR="$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)"
+REPO="${LINSHUN_REPO:-libo0118/linshun}"
+VERSION="${LINSHUN_VERSION:-latest}"
 PLUGIN_DIR="${HOME}/.gemini/config/plugins/linshun"
 BIN_DIR="${HOME}/.local/bin"
 
+SCRIPT_DIR=""
+case "$0" in
+  */*|*.sh)
+    if [ -f "$0" ]; then
+      SCRIPT_DIR="$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)"
+    fi
+    ;;
+esac
+
 BIN_SRC=""
-if [ -x "${SCRIPT_DIR}/bin/linshun" ]; then
-  BIN_SRC="${SCRIPT_DIR}/bin/linshun"
-elif [ -x "${SCRIPT_DIR}/target/x86_64-unknown-linux-musl/release/linshun" ]; then
-  BIN_SRC="${SCRIPT_DIR}/target/x86_64-unknown-linux-musl/release/linshun"
-elif [ -x "${SCRIPT_DIR}/target/release/linshun" ]; then
-  BIN_SRC="${SCRIPT_DIR}/target/release/linshun"
-else
-  echo "Error: compiled 'linshun' binary not found." >&2
-  echo "Build it first with: cargo build --release --target x86_64-unknown-linux-musl" >&2
-  exit 1
+PLUGIN_SRC=""
+TMP_DIR=""
+
+cleanup() {
+  if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
+    rm -rf "${TMP_DIR}"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if [ -n "${SCRIPT_DIR}" ]; then
+  if [ -x "${SCRIPT_DIR}/bin/linshun" ]; then
+    BIN_SRC="${SCRIPT_DIR}/bin/linshun"
+  elif [ -x "${SCRIPT_DIR}/target/x86_64-unknown-linux-musl/release/linshun" ]; then
+    BIN_SRC="${SCRIPT_DIR}/target/x86_64-unknown-linux-musl/release/linshun"
+  elif [ -x "${SCRIPT_DIR}/target/release/linshun" ]; then
+    BIN_SRC="${SCRIPT_DIR}/target/release/linshun"
+  fi
+  if [ -f "${SCRIPT_DIR}/plugin/plugin.json" ]; then
+    PLUGIN_SRC="${SCRIPT_DIR}/plugin"
+  elif [ -f "${SCRIPT_DIR}/plugin.json" ]; then
+    PLUGIN_SRC="${SCRIPT_DIR}"
+  fi
 fi
 
-PLUGIN_SRC="${SCRIPT_DIR}/plugin"
-if [ ! -f "${PLUGIN_SRC}/plugin.json" ]; then
-  PLUGIN_SRC="${SCRIPT_DIR}"
+# Remote download mode when executed via `curl ... | sh` or without a local binary
+if [ -z "${BIN_SRC}" ] || [ -z "${PLUGIN_SRC}" ]; then
+  ARCH="$(uname -m)"
+  if [ "${ARCH}" != "x86_64" ] && [ "${ARCH}" != "amd64" ]; then
+    echo "Error: prebuilt static binary currently targets x86_64 (detected: ${ARCH}). Build from source with Cargo." >&2
+    exit 1
+  fi
+  ASSET="linshun-linux-x86_64.tar.gz"
+  if [ "${VERSION}" = "latest" ]; then
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  else
+    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+  fi
+
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/linshun-install.XXXXXX")"
+  echo "Downloading ${ASSET} from ${BASE_URL}..."
+  curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+
+  if curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      (cd "${TMP_DIR}" && grep " ${ASSET}\$" SHA256SUMS | sha256sum -c - >/dev/null)
+      echo "SHA256 checksum verified."
+    fi
+  fi
+
+  tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}"
+  BIN_SRC="${TMP_DIR}/linshun-linux-x86_64/bin/linshun"
+  PLUGIN_SRC="${TMP_DIR}/linshun-linux-x86_64/plugin"
+fi
+
+if [ ! -x "${BIN_SRC}" ] || [ ! -f "${PLUGIN_SRC}/plugin.json" ]; then
+  echo "Error: failed to locate LinShun binary or plugin manifest." >&2
+  exit 1
 fi
 
 mkdir -p "${PLUGIN_DIR}/bin" "${PLUGIN_DIR}/rules" "${PLUGIN_DIR}/assets" "${BIN_DIR}"
