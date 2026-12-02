@@ -1,0 +1,12 @@
+{
+  "name": "linshun",
+  "displayName": "LinShun",
+  "version": "0.1.0",
+  "description": "Fast cross-distro Linux file & document indexing MCP (inspired by WinShun): millisecond filename search with Chinese pinyin, full-text & regex content search across text/code/PDF/DOCX/XLSX/PPTX with exact line/page/slide/row location.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Search my files by Chinese pinyin or extension across local disks",
+    "Find which PDF or Office document mentions a keyword and show the exact page or sheet row",
+    "List files modified in the last 3 days across my home and data mounts"
+  ]
+}

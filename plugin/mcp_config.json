@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "index": {
+      "command": "/bin/sh",
+      "args": [
+        "-c",
+        "exec \"$1\" mcp",
+        "sh",
+        "${PLUGIN_ROOT}/bin/linshun"
+      ],
+      "tools": {
+        "search_files": {
+          "eager": true
+        },
+        "search_content": {
+          "eager": true
+        },
+        "read_file_text": {
+          "eager": true
+        },
+        "recent_files": {
+          "eager": true
+        },
+        "list_folder": {
+          "eager": true
+        },
+        "get_file_info": {
+          "eager": true
+        },
+        "index_status": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

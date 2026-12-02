@@ -1,0 +1,33 @@
+name: Build Static Linux Binary
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build static musl release
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Verify static linkage
+        run: |
+          file target/x86_64-unknown-linux-musl/release/linshun
+          ldd target/x86_64-unknown-linux-musl/release/linshun 2>&1 || true
+      - name: Package portable bundle
+        run: |
+          mkdir -p bundle/linshun-linux-x86_64/bin bundle/linshun-linux-x86_64/plugin
+          cp target/x86_64-unknown-linux-musl/release/linshun bundle/linshun-linux-x86_64/bin/
+          cp -r plugin/* bundle/linshun-linux-x86_64/plugin/
+          cp install.sh README.md LICENSE bundle/linshun-linux-x86_64/
+          tar -czf linshun-linux-x86_64.tar.gz -C bundle linshun-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linshun-linux-x86_64
+          path: linshun-linux-x86_64.tar.gz
