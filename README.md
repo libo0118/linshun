@@ -74,7 +74,7 @@ agy plugin list --json
 - **Whole-machine mount discovery**: Reads `/proc/mounts` to index real local & external data mounts (`/`, `/home`, `/mnt/*`, `/media/*`, `/run/media/*`, `/data*`), automatically excluding virtual/temp filesystems (`/proc`, `/sys`, `/dev`, `/tmp`, `/var/cache`, Docker/Flatpak overlays, etc.).
 - **Chinese Pinyin filename search**: Supports initials (`bg` → `报告`), full pinyin (`baogao`), mixed prefixes (`bgao`), and polyphonic Hanzi.
 - **Persistent CJK 1–2 gram + ASCII 3-gram content index**: Sub-millisecond inverted candidate filtering + parallel regex/phrase verification with exact location reporting:
-  - Plain text & source code (UTF-8 / UTF-16 / GB18030): `line`
+  - Plain text & source code (auto-detected via `chardetng`: UTF-8 / UTF-16 / GB18030 / Big5 / Shift-JIS / EUC-KR / Latin-1): `line`
   - PDF (pure-Rust `lopdf` + automatic `pdftotext` fallback for CJK CID fonts): `[page N]`
   - Word (`.docx`): paragraph text
   - Excel (`.xlsx`): `[sheet Name]` + `[row N]`
@@ -87,7 +87,7 @@ agy plugin list --json
 | :--- | :--- |
 | `search_files` | Millisecond filename/folder search across indexed mounts (Chinese pinyin, `"phrases"`, `!exclusions`, wildcards, `ext:`, `size:`, `\|` OR, `folders`, 8 sort modes). |
 | `search_content` | Full-text & regex content search across text/code and PDF/DOCX/XLSX/PPTX returning exact `line` / `page` / `slide` / `sheet`+`row` location & snippet. |
-| `read_file_text` | Unified paginated text reader (`offset`, `max_chars`) with `[page N]`, `[slide N]`, `[sheet Name]` markers. |
+| `read_file_text` | Unified reader with auto encoding detection, `[page N]`/`[slide N]`/`[sheet Name]` markers, char pagination (`offset`/`max_chars`), optional 1-based `line_numbers`, and line-range slicing (`start_line`/`max_lines`). |
 | `recent_files` | Recently modified files/folders filtered by folder, extension, days, or size. |
 | `list_folder` | Instant in-memory directory listing (zero disk I/O). |
 | `get_file_info` | Live disk metadata + whether the path is indexed. |
@@ -99,6 +99,7 @@ agy plugin list --json
 linshun status
 linshun search "baogao ext:pdf,docx"
 linshun content "关键指标 ext:xlsx;pdf"
+linshun read /path/to/file.rs --line-numbers --start-line 1 --max-lines 80
 linshun read /path/to/file.pdf --offset 0 --max-chars 8000
 linshun reindex
 linshun install-service

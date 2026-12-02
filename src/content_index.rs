@@ -701,37 +701,112 @@ impl ContentIndex {
             }
         }
 
-        let (full_text, kind_str, cut, note) = if let Some(txt) = cached_text {
-            (txt, "document".to_string(), false, None)
+        let (full_text, kind_str, cut, note, encoding) = if let Some(txt) = cached_text {
+            (txt, "document".to_string(), false, None, Some("utf-8".to_string()))
         } else {
             let extracted = extract_file(p, cfg)?;
             let k = match extracted.kind {
                 DocKind::Document => "document",
                 DocKind::Text => "text",
             };
-            (extracted.text, k.to_string(), extracted.cut, extracted.note)
+            (
+                extracted.text,
+                k.to_string(),
+                extracted.cut,
+                extracted.note,
+                extracted.encoding,
+            )
         };
 
         let total_chars = full_text.chars().count();
-        let offset = req.offset.min(total_chars);
         let max_chars = req.max_chars.clamp(200, 100_000);
-        let slice: String = full_text.chars().skip(offset).take(max_chars).collect();
-        let slice_chars = slice.chars().count();
+
+        // Line-based slicing mode when `start_line` or `max_lines` is explicitly requested
+        if req.start_line.is_some() || req.max_lines.is_some() {
+            let all_lines: Vec<&str> = full_text.lines().collect();
+            let total_lines = all_lines.len();
+            let start_1 = req.start_line.unwrap_or(1).max(1);
+            let start_idx = start_1.saturating_sub(1).min(total_lines);
+            let max_lines = req.max_lines.unwrap_or(200).clamp(1, 2000);
+            let with_nums = req.line_numbers;
+
+            let mut out = String::new();
+            let mut taken = 0usize;
+            for (i, line) in all_lines[start_idx..].iter().enumerate() {
+                if taken >= max_lines {
+                    break;
+                }
+                let formatted = if with_nums {
+                    format!("{}\t{}\n", start_idx + i + 1, line)
+                } else {
+                    format!("{}\n", line)
+                };
+                if !out.is_empty() && out.chars().count() + formatted.chars().count() > max_chars {
+                    break;
+                }
+                out.push_str(&formatted);
+                taken += 1;
+            }
+            let next_line = if start_idx + taken < total_lines {
+                Some(start_idx + taken + 1)
+            } else {
+                None
+            };
+            return Ok(ReadFileTextResponse {
+                path: norm,
+                kind: kind_str,
+                text: out,
+                chars: total_chars,
+                offset: 0,
+                next_offset: None,
+                cut,
+                note,
+                encoding,
+                total_lines: Some(total_lines),
+                start_line: Some(start_1),
+                next_line,
+            });
+        }
+
+        // Default char-offset pagination mode (optionally with 1-based line numbers)
+        let offset = req.offset.min(total_chars);
+        let raw_slice: String = full_text.chars().skip(offset).take(max_chars).collect();
+        let slice_chars = raw_slice.chars().count();
         let next_offset = if offset + slice_chars < total_chars {
             Some(offset + slice_chars)
         } else {
             None
         };
 
+        let (text, total_lines, start_line) = if req.line_numbers {
+            let prefix_newlines = full_text.chars().take(offset).filter(|&c| c == '\n').count();
+            let first_line_no = prefix_newlines + 1;
+            let total_l = full_text.lines().count();
+            let mut numbered = String::with_capacity(raw_slice.len() + 256);
+            for (i, l) in raw_slice.split('\n').enumerate() {
+                if i > 0 {
+                    numbered.push('\n');
+                }
+                numbered.push_str(&format!("{}\t{}", first_line_no + i, l));
+            }
+            (numbered, Some(total_l), Some(first_line_no))
+        } else {
+            (raw_slice, None, None)
+        };
+
         Ok(ReadFileTextResponse {
             path: norm,
             kind: kind_str,
-            text: slice,
+            text,
             chars: total_chars,
             offset,
             next_offset,
             cut,
             note,
+            encoding,
+            total_lines,
+            start_line,
+            next_line: None,
         })
     }
 
@@ -1216,6 +1291,12 @@ pub struct ReadFileTextRequest {
     pub offset: usize,
     #[serde(default = "default_max_chars")]
     pub max_chars: usize,
+    #[serde(default)]
+    pub line_numbers: bool,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub max_lines: Option<usize>,
 }
 
 fn default_max_chars() -> usize {
@@ -1234,4 +1315,12 @@ pub struct ReadFileTextResponse {
     pub cut: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_line: Option<usize>,
 }

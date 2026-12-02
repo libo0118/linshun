@@ -176,6 +176,9 @@ fn cli_read(args: &[String]) -> Result<(), String> {
     let mut path = String::new();
     let mut offset = 0usize;
     let mut max_chars = 20_000usize;
+    let mut line_numbers = false;
+    let mut start_line: Option<usize> = None;
+    let mut max_lines: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -188,6 +191,18 @@ fn cli_read(args: &[String]) -> Result<(), String> {
                 max_chars = args[i + 1].parse().unwrap_or(20_000);
                 i += 2;
             }
+            "--line-numbers" | "-n" => {
+                line_numbers = true;
+                i += 1;
+            }
+            "--start-line" if i + 1 < args.len() => {
+                start_line = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--max-lines" if i + 1 < args.len() => {
+                max_lines = args[i + 1].parse().ok();
+                i += 2;
+            }
             other if path.is_empty() => {
                 path = other.to_string();
                 i += 1;
@@ -196,14 +211,17 @@ fn cli_read(args: &[String]) -> Result<(), String> {
         }
     }
     if path.is_empty() {
-        return Err("Usage: linshun read <path> [--offset N] [--max-chars N]".into());
+        return Err("Usage: linshun read <path> [--offset N] [--max-chars N] [--line-numbers] [--start-line N] [--max-lines N]".into());
     }
     let val = call_daemon(
         "read_file_text",
         json!({
             "path": path,
             "offset": offset,
-            "max_chars": max_chars
+            "max_chars": max_chars,
+            "line_numbers": line_numbers,
+            "start_line": start_line,
+            "max_lines": max_lines
         }),
         true,
     )?;

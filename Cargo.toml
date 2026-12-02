@@ -1,6 +1,6 @@
 [package]
 name = "linshun"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Cross-distro static Linux file & document indexing daemon + MCP server (inspired by WinShun)"
 license = "MIT"
@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 bincode = "1.3"
+chardetng = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 encoding_rs = "0.8"
 libc = "0.2"

@@ -217,14 +217,17 @@ fn tool_definitions() -> Value {
         {
             "name": "read_file_text",
             "title": "Read text of a file or document",
-            "description": "Read the text of a plain text/code file or an office/PDF document (docx, xlsx, pptx, pdf) with [page N], [slide N], and [sheet Name] markers. Supports pagination via offset and max_chars.",
+            "description": "Read the text of a plain text/code file (with automatic encoding detection for UTF-8, UTF-16, GB18030, Big5, Shift-JIS, etc.) or an office/PDF document (docx, xlsx, pptx, pdf) with [page N], [slide N], and [sheet Name] markers. Supports char pagination (offset/max_chars), optional 1-based line numbers (line_numbers=true), and line-range slicing (start_line/max_lines).",
             "annotations": read_only_annotations(),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Absolute path to the file" },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Start character offset" },
-                    "max_chars": { "type": "integer", "minimum": 200, "maximum": 100000, "default": 20000, "description": "Maximum characters to return" }
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Start character offset (ignored when start_line/max_lines is set)" },
+                    "max_chars": { "type": "integer", "minimum": 200, "maximum": 100000, "default": 20000, "description": "Maximum characters to return" },
+                    "line_numbers": { "type": "boolean", "default": false, "description": "Prefix each line with 1-based line number and tab" },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based start line for line-range slicing" },
+                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Optional maximum number of lines to return (default 200 when start_line is set)" }
                 },
                 "required": ["path"]
             }

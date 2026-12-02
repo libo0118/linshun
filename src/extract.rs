@@ -1,4 +1,5 @@
-use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
+use chardetng::EncodingDetector;
+use encoding_rs::{UTF_16BE, UTF_16LE};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ pub struct ExtractedDoc {
     pub kind: DocKind,
     pub cut: bool,
     pub note: Option<String>,
+    pub encoding: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +69,7 @@ pub fn extract_file(path: &Path, cfg: &Config) -> Result<ExtractedDoc, String> {
                     meta.len(),
                     max_bytes
                 )),
+                encoding: None,
             });
         }
         let raw = fs::read(path).map_err(|e| format!("Failed to read file: {}", e))?;
@@ -90,6 +93,7 @@ pub fn extract_file(path: &Path, cfg: &Config) -> Result<ExtractedDoc, String> {
                     kind: DocKind::Document,
                     cut,
                     note,
+                    encoding: Some("utf-8".into()),
                 })
             }
             Err(err) => Ok(ExtractedDoc {
@@ -97,6 +101,7 @@ pub fn extract_file(path: &Path, cfg: &Config) -> Result<ExtractedDoc, String> {
                 kind: DocKind::Document,
                 cut: false,
                 note: Some(err),
+                encoding: None,
             }),
         }
     } else {
@@ -119,15 +124,17 @@ pub fn extract_file(path: &Path, cfg: &Config) -> Result<ExtractedDoc, String> {
                 kind: DocKind::Text,
                 cut: false,
                 note: Some("Binary file (no readable text)".into()),
+                encoding: None,
             });
         }
-        let decoded = decode_text_bytes(&buf);
+        let (decoded, enc_name) = decode_text_bytes(&buf);
         let (clipped, char_cut) = truncate_chars(decoded, cfg.max_extracted_chars);
         Ok(ExtractedDoc {
             text: clipped,
             kind: DocKind::Text,
             cut: file_cut || char_cut,
             note: None,
+            encoding: Some(enc_name),
         })
     }
 }
@@ -146,25 +153,30 @@ fn looks_binary(bytes: &[u8]) -> bool {
     bytes[..check_len].contains(&0)
 }
 
-fn decode_text_bytes(bytes: &[u8]) -> String {
+fn decode_text_bytes(bytes: &[u8]) -> (String, String) {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+        return (
+            String::from_utf8_lossy(&bytes[3..]).into_owned(),
+            "utf-8-bom".into(),
+        );
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let (s, _, _) = UTF_16LE.decode(&bytes[2..]);
-        return s.into_owned();
+        return (s.into_owned(), "utf-16le".into());
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         let (s, _, _) = UTF_16BE.decode(&bytes[2..]);
-        return s.into_owned();
+        return (s.into_owned(), "utf-16be".into());
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            let (s, _, _) = GB18030.decode(bytes);
-            s.into_owned()
-        }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (s.to_string(), "utf-8".into());
     }
+    let mut det = EncodingDetector::new();
+    let sample_len = bytes.len().min(64 * 1024);
+    det.feed(&bytes[..sample_len], sample_len == bytes.len());
+    let enc = det.guess(None, true);
+    let (s, _, _) = enc.decode(bytes);
+    (s.into_owned(), enc.name().to_ascii_lowercase())
 }
 
 fn truncate_chars(s: String, max_chars: usize) -> (String, bool) {

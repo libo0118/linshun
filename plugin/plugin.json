@@ -1,7 +1,7 @@
 {
   "name": "linshun",
   "displayName": "LinShun",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Fast cross-distro Linux file & document indexing MCP (inspired by WinShun): millisecond filename search with Chinese pinyin, full-text & regex content search across text/code/PDF/DOCX/XLSX/PPTX with exact line/page/slide/row location.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
