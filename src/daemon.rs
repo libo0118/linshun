@@ -7,7 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -18,11 +18,36 @@ use crate::content_index::{
     ContentIndex, ReadFileTextRequest, SearchContentRequest,
 };
 use crate::file_index::{
-    index_state_str, FileIndex, IndexState, ListFolderRequest, RecentFilesRequest,
+    index_state_str, now_unix_secs, FileIndex, IndexState, ListFolderRequest, RecentFilesRequest,
     SearchFilesRequest, WatchStats,
 };
 use crate::mounts::{effective_content_roots, effective_file_roots, read_inotify_max_watches};
 use crate::watcher::FsWatcher;
+
+static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    SIGNAL_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+#[inline]
+fn is_shutting_down(shutdown: &AtomicBool) -> bool {
+    shutdown.load(Ordering::Relaxed) || SIGNAL_SHUTDOWN.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -48,10 +73,12 @@ struct DaemonCtx {
     content_roots: Arc<RwLock<Vec<PathBuf>>>,
     reindex_tx: mpsc::Sender<()>,
     shutdown: Arc<AtomicBool>,
+    last_rpc_at: Arc<AtomicU64>,
     started_at: Instant,
 }
 
 pub fn run_daemon() -> Result<(), String> {
+    install_signal_handlers();
     let cfg = Arc::new(Config::load_or_default());
     cfg.ensure_dirs()
         .map_err(|e| format!("Failed to create linshun directories: {}", e))?;
@@ -78,6 +105,11 @@ pub fn run_daemon() -> Result<(), String> {
 
     let mut initial_file_idx = FileIndex::new();
     let had_file_snap = initial_file_idx.load_snapshot();
+    let initial_file_fp = if had_file_snap {
+        Some(initial_file_idx.content_fingerprint())
+    } else {
+        None
+    };
     if !had_file_snap {
         initial_file_idx.state = IndexState::Building;
     }
@@ -87,7 +119,7 @@ pub fn run_daemon() -> Result<(), String> {
     initial_file_idx.mounts = mounts;
 
     let mut initial_content_idx = ContentIndex::new();
-    let _ = initial_content_idx.load_snapshot();
+    let _had_content_snap = initial_content_idx.load_snapshot();
 
     let file_index = Arc::new(RwLock::new(initial_file_idx));
     let content_index = Arc::new(RwLock::new(initial_content_idx));
@@ -96,6 +128,7 @@ pub fn run_daemon() -> Result<(), String> {
     ))));
     let content_roots_lock = Arc::new(RwLock::new(initial_content_roots.clone()));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let last_rpc_at = Arc::new(AtomicU64::new(now_unix_secs() as u64));
     let (reindex_tx, reindex_rx) = mpsc::channel::<()>();
     let (dirty_tx, dirty_rx) = mpsc::channel::<PathBuf>();
 
@@ -107,22 +140,26 @@ pub fn run_daemon() -> Result<(), String> {
         content_roots: Arc::clone(&content_roots_lock),
         reindex_tx,
         shutdown: Arc::clone(&shutdown),
+        last_rpc_at: Arc::clone(&last_rpc_at),
         started_at: Instant::now(),
     });
 
     // Background indexer & watcher thread
-    {
+    let indexer_handle = {
         let cfg_bg = Arc::clone(&cfg);
         let f_bg = Arc::clone(&file_index);
         let c_bg = Arc::clone(&content_index);
         let w_bg = Arc::clone(&watch_stats);
         let cr_bg = Arc::clone(&content_roots_lock);
         let shut_bg = Arc::clone(&shutdown);
+        let rpc_at_bg = Arc::clone(&last_rpc_at);
         let dirty_tx_bg = dirty_tx.clone();
 
         thread::Builder::new()
             .name("linshun-indexer".into())
             .spawn(move || {
+                let mut last_saved_file_fp: Option<u64> = initial_file_fp;
+
                 // Start watcher immediately on content roots (or home) so changes during initial scan aren't missed.
                 let mut _active_watcher = Some(FsWatcher::start(
                     initial_content_roots.clone(),
@@ -139,8 +176,16 @@ pub fn run_daemon() -> Result<(), String> {
                 // Initial full scan (fast parallel walk)
                 let mut built = FileIndex::build_full(&cfg_bg);
                 let new_c_roots = effective_content_roots(&cfg_bg, &built.mounts);
-                // Save snapshot BEFORE acquiring write lock so readers are NEVER blocked by compression/disk I/O!
-                let _ = built.save_snapshot();
+                let built_fp = built.content_fingerprint();
+                let file_changed = !had_file_snap || last_saved_file_fp != Some(built_fp);
+                if file_changed {
+                    // Save snapshot BEFORE acquiring write lock so readers are NEVER blocked by compression/disk I/O!
+                    if built.save_snapshot().is_ok() {
+                        last_saved_file_fp = Some(built_fp);
+                    }
+                } else {
+                    built.dirty = false;
+                }
                 if let Ok(mut cr) = cr_bg.write() {
                     *cr = new_c_roots.clone();
                 }
@@ -148,15 +193,17 @@ pub fn run_daemon() -> Result<(), String> {
                     *guard = built;
                 }
 
-                // Initial content indexing pass
-                ContentIndex::run_indexing_pass(&c_bg, &f_bg, &new_c_roots, &cfg_bg);
+                // Initial content indexing & stale-doc pruning pass (saves only if dirty)
+                ContentIndex::run_indexing_pass(&c_bg, &f_bg, &new_c_roots, &cfg_bg, true);
 
                 // Periodic reconcile & dirty-file consumer loop
                 let reconcile_every = Duration::from_secs(cfg_bg.reconcile_interval_secs.max(60));
+                let flush_every = Duration::from_secs(cfg_bg.snapshot_flush_interval_secs.max(60));
                 let mut last_reconcile = Instant::now();
                 let mut last_snap_save = Instant::now();
+                let mut last_cold_advise_rpc: u64 = 0;
 
-                while !shut_bg.load(Ordering::Relaxed) {
+                while !is_shutting_down(&shut_bg) {
                     // Drain dirty content events from inotify (debounced in small batches)
                     let mut dirty_batch: Vec<PathBuf> = Vec::new();
                     while let Ok(p) = dirty_rx.try_recv() {
@@ -167,23 +214,44 @@ pub fn run_daemon() -> Result<(), String> {
                             break;
                         }
                     }
-                    for p in dirty_batch {
-                        ContentIndex::index_single_path(&c_bg, &f_bg, &p, &cfg_bg);
+                    if !dirty_batch.is_empty() {
+                        let cur_c_roots = cr_bg
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        for p in dirty_batch {
+                            ContentIndex::index_single_path(&c_bg, &f_bg, &p, &cur_c_roots, &cfg_bg);
+                        }
                     }
 
-                    // Periodic snapshot flush if dirty (serialize & compress completely OUTSIDE locks!)
-                    if last_snap_save.elapsed() >= Duration::from_secs(300) {
+                    // Periodic snapshot flush if dirty (serialize & compress completely OUTSIDE locks for FileIndex!)
+                    if last_snap_save.elapsed() >= flush_every {
                         let f_snap = f_bg.read().ok().and_then(|f| {
-                            if f.dirty {
-                                Some(f.clone_snapshot_data())
+                            if !f.dirty {
+                                return None;
+                            }
+                            let cur_fp = f.content_fingerprint();
+                            if last_saved_file_fp == Some(cur_fp) {
+                                Some((cur_fp, None))
                             } else {
-                                None
+                                Some((cur_fp, Some(f.clone_snapshot_data())))
                             }
                         });
-                        if let Some((active, roots)) = f_snap {
-                            if FileIndex::write_snapshot_payload(active, roots).is_ok() {
-                                if let Ok(mut f) = f_bg.write() {
-                                    f.dirty = false;
+                        if let Some((cur_fp, maybe_payload)) = f_snap {
+                            match maybe_payload {
+                                Some(payload) => {
+                                    if FileIndex::write_snapshot_payload(payload).is_ok() {
+                                        last_saved_file_fp = Some(cur_fp);
+                                        if let Ok(mut f) = f_bg.write() {
+                                            f.dirty = false;
+                                        }
+                                    }
+                                }
+                                None => {
+                                    // Net state matches last persisted snapshot; skip redundant write.
+                                    if let Ok(mut f) = f_bg.write() {
+                                        f.dirty = false;
+                                    }
                                 }
                             }
                         }
@@ -195,6 +263,16 @@ pub fn run_daemon() -> Result<(), String> {
                         last_snap_save = Instant::now();
                     }
 
+                    // Idle trim: drop clean mmap segment pages from RSS after 60s of RPC inactivity.
+                    let rpc_ts = rpc_at_bg.load(Ordering::Relaxed);
+                    let now_ts = now_unix_secs() as u64;
+                    if rpc_ts != last_cold_advise_rpc && now_ts.saturating_sub(rpc_ts) >= 60 {
+                        if let Ok(c) = c_bg.read() {
+                            c.advise_cold();
+                        }
+                        last_cold_advise_rpc = rpc_ts;
+                    }
+
                     // Check explicit reindex trigger or periodic reconcile
                     let manual = reindex_rx.try_recv().is_ok();
                     if manual || last_reconcile.elapsed() >= reconcile_every {
@@ -202,27 +280,38 @@ pub fn run_daemon() -> Result<(), String> {
                         while reindex_rx.try_recv().is_ok() {}
                         let mut rebuilt = FileIndex::build_full(&cfg_bg);
                         let c_roots = effective_content_roots(&cfg_bg, &rebuilt.mounts);
-                        // Save snapshot BEFORE taking write lock
-                        let _ = rebuilt.save_snapshot();
+                        let rebuilt_fp = rebuilt.content_fingerprint();
+                        let file_changed = last_saved_file_fp != Some(rebuilt_fp);
+                        if manual && file_changed {
+                            // Save snapshot BEFORE taking write lock
+                            if rebuilt.save_snapshot().is_ok() {
+                                last_saved_file_fp = Some(rebuilt_fp);
+                            }
+                        } else {
+                            // Defer disk persistence to the snapshot_flush_interval_secs timer (or skip if unchanged).
+                            rebuilt.dirty = file_changed;
+                        }
                         if let Ok(mut cr) = cr_bg.write() {
                             *cr = c_roots.clone();
                         }
                         if let Ok(mut guard) = f_bg.write() {
                             *guard = rebuilt;
                         }
-                        ContentIndex::run_indexing_pass(&c_bg, &f_bg, &c_roots, &cfg_bg);
+                        ContentIndex::run_indexing_pass(&c_bg, &f_bg, &c_roots, &cfg_bg, manual);
                         last_reconcile = Instant::now();
-                        last_snap_save = Instant::now();
+                        if manual {
+                            last_snap_save = Instant::now();
+                        }
                     }
 
                     thread::sleep(Duration::from_millis(250));
                 }
             })
-            .map_err(|e| format!("Failed to spawn indexer thread: {}", e))?;
-    }
+            .map_err(|e| format!("Failed to spawn indexer thread: {}", e))?
+    };
 
     // Main socket accept loop
-    while !shutdown.load(Ordering::Relaxed) {
+    while !is_shutting_down(&shutdown) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let ctx_conn = Arc::clone(&ctx);
@@ -239,6 +328,9 @@ pub fn run_daemon() -> Result<(), String> {
             }
         }
     }
+
+    // Wait for background indexer to exit cleanly before final snapshot flush
+    let _ = indexer_handle.join();
 
     // Graceful shutdown: persist dirty snapshots and remove socket
     if let Ok(mut f) = file_index.write() {
@@ -296,6 +388,8 @@ fn handle_connection(stream: UnixStream, ctx: Arc<DaemonCtx>) {
 }
 
 fn dispatch_rpc(ctx: &DaemonCtx, req: RpcRequest) -> RpcResponse {
+    ctx.last_rpc_at
+        .store(now_unix_secs() as u64, Ordering::Relaxed);
     match req.method.as_str() {
         "ping" => RpcResponse {
             ok: true,
@@ -332,9 +426,13 @@ fn dispatch_rpc(ctx: &DaemonCtx, req: RpcRequest) -> RpcResponse {
                     f.last_scan_ms,
                 )
             };
-            let c_stats = {
+            let (c_stats, seg_count, seg_bytes) = {
                 let c = ctx.content_index.read().unwrap();
-                Arc::clone(&c.stats)
+                (
+                    Arc::clone(&c.stats),
+                    c.segment_count(),
+                    c.total_segment_bytes(),
+                )
             };
             let c_roots: Vec<String> = ctx
                 .content_roots
@@ -366,6 +464,8 @@ fn dispatch_rpc(ctx: &DaemonCtx, req: RpcRequest) -> RpcResponse {
                     "roots": roots,
                     "mounts": mounts,
                     "last_scan_ms": scan_ms,
+                    "reconcile_interval_secs": ctx.cfg.reconcile_interval_secs.max(60),
+                    "snapshot_flush_interval_secs": ctx.cfg.snapshot_flush_interval_secs.max(60),
                 },
                 "content_index": {
                     "enabled": ctx.cfg.content_enabled,
@@ -374,6 +474,8 @@ fn dispatch_rpc(ctx: &DaemonCtx, req: RpcRequest) -> RpcResponse {
                     "documents": c_stats.indexed_documents.load(Ordering::Relaxed),
                     "pending": c_stats.pending.load(Ordering::Relaxed),
                     "reading": c_stats.reading.load(Ordering::Relaxed),
+                    "segments": seg_count,
+                    "segment_bytes": seg_bytes,
                     "roots": c_roots,
                 },
                 "watcher": {

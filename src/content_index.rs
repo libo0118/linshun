@@ -2,8 +2,11 @@ use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -15,11 +18,18 @@ use crate::extract::{
 };
 use crate::file_index::{
     format_iso8601, matches_any_folder, normalize_folder_filters, normalize_single_path,
-    tokenize_query, wildcard_to_regex, FileIndex,
+    tokenize_query, wildcard_to_regex, FileIndex, FLAG_HIDDEN, FLAG_LOW_PRIORITY,
 };
 use crate::pinyin_match::is_han;
 
-const CONTENT_MAGIC: &[u8; 8] = b"LNCONT01";
+const CONTENT_META_MAGIC: &[u8; 8] = b"LNCMET02";
+const SEGMENT_MAGIC: &[u8; 8] = b"LNSEG001";
+const SEGMENT_HEADER_LEN: usize = 32;
+const TERM_ENTRY_LEN: usize = 16;
+/// Flush in-memory delta postings to an immutable disk segment once this many posting pairs accumulate.
+const MEM_POSTING_FLUSH_THRESHOLD: usize = 1_500_000;
+/// Compact segments once segment count reaches this threshold.
+const COMPACT_MAX_SEGMENTS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocMeta {
@@ -37,9 +47,10 @@ pub struct DocMeta {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct ContentSnapshot {
+struct ContentMetaSnapshot {
     docs: Vec<DocMeta>,
-    postings: Vec<(u64, Vec<u32>)>,
+    segment_ids: Vec<u64>,
+    next_segment_id: u64,
 }
 
 pub struct ContentStats {
@@ -60,48 +71,383 @@ impl ContentStats {
     }
 }
 
+// ---- Read-only mmap disk segment (LNSEG001: delta+varint postings + sorted 16B term dict) ----
+
+struct MmapRegion {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+// Safety: MmapRegion maps an immutable read-only file (`PROT_READ | MAP_SHARED`) that is never
+// mutated in place after atomic rename and is unmapped strictly on Drop.
+unsafe impl Send for MmapRegion {}
+unsafe impl Sync for MmapRegion {}
+
+impl MmapRegion {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len < SEGMENT_HEADER_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "segment shorter than header",
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { ptr, len })
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+
+    fn advise_cold(&self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::madvise(self.ptr, self.len, libc::MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+struct MmapSegment {
+    id: u64,
+    region: MmapRegion,
+    num_terms: usize,
+    dict_offset: usize,
+    postings_offset: usize,
+}
+
+impl MmapSegment {
+    fn open(id: u64, path: &Path) -> io::Result<Self> {
+        let region = MmapRegion::open(path)?;
+        let bytes = region.as_bytes();
+        if &bytes[0..8] != SEGMENT_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad segment magic",
+            ));
+        }
+        let num_terms = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let dict_offset = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+        let postings_offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+        let dict_bytes = num_terms
+            .checked_mul(TERM_ENTRY_LEN)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "dict overflow"))?;
+        if postings_offset < SEGMENT_HEADER_LEN
+            || postings_offset > dict_offset
+            || dict_offset.checked_add(dict_bytes).map_or(true, |end| end > bytes.len())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt segment offsets",
+            ));
+        }
+        Ok(Self {
+            id,
+            region,
+            num_terms,
+            dict_offset,
+            postings_offset,
+        })
+    }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.region.len
+    }
+
+    #[inline]
+    fn term_at(&self, idx: usize) -> (u64, u32, u32) {
+        let b = self.region.as_bytes();
+        let off = self.dict_offset + idx * TERM_ENTRY_LEN;
+        let gram = u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+        let post_off = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap());
+        let post_len = u32::from_le_bytes(b[off + 12..off + 16].try_into().unwrap());
+        (gram, post_off, post_len)
+    }
+
+    #[inline]
+    fn posting_slice(&self, post_off: u32, post_len: u32) -> &[u8] {
+        let start = self.postings_offset + post_off as usize;
+        let end = start + post_len as usize;
+        let b = self.region.as_bytes();
+        if end <= self.dict_offset && end <= b.len() {
+            &b[start..end]
+        } else {
+            &[]
+        }
+    }
+
+    /// Binary search for `target_gram` in the mmap'd sorted dictionary (~150 ns, zero heap alloc).
+    fn find_gram(&self, target_gram: u64) -> Option<(u32, u32)> {
+        let mut lo = 0usize;
+        let mut hi = self.num_terms;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (g, poff, plen) = self.term_at(mid);
+            match g.cmp(&target_gram) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some((poff, plen)),
+            }
+        }
+        None
+    }
+
+    fn decode_gram(&self, target_gram: u64, out: &mut Vec<u32>) {
+        if let Some((poff, plen)) = self.find_gram(target_gram) {
+            decode_delta_varints(self.posting_slice(poff, plen), out);
+        }
+    }
+
+    fn advise_cold(&self) {
+        self.region.advise_cold();
+    }
+}
+
+#[inline]
+fn encode_delta_varints(ids: &[u32], out: &mut Vec<u8>) {
+    let mut prev = 0u32;
+    for (idx, &id) in ids.iter().enumerate() {
+        let mut v = if idx == 0 { id } else { id - prev };
+        prev = id;
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+fn decode_delta_varints(bytes: &[u8], out: &mut Vec<u32>) {
+    let mut i = 0usize;
+    let mut acc = 0u32;
+    let mut first = true;
+    while i < bytes.len() {
+        let mut val = 0u32;
+        let mut shift = 0u32;
+        loop {
+            if i >= bytes.len() {
+                return;
+            }
+            let b = bytes[i];
+            i += 1;
+            if shift < 32 {
+                val |= ((b & 0x7F) as u32) << shift;
+            }
+            if (b & 0x80) == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        acc = if first {
+            first = false;
+            val
+        } else {
+            acc.wrapping_add(val)
+        };
+        out.push(acc);
+    }
+}
+
+fn write_segment_from_sorted_iter<I>(path: &Path, sorted_terms: I) -> io::Result<()>
+where
+    I: Iterator<Item = (u64, Vec<u32>)>,
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+    let file = File::create(&tmp)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+
+    // Placeholder 32-byte header
+    writer.write_all(&[0u8; SEGMENT_HEADER_LEN])?;
+
+    let mut dict: Vec<(u64, u32, u32)> = Vec::new();
+    let mut varint_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut post_off: u64 = 0;
+
+    for (gram, ids) in sorted_terms {
+        if ids.is_empty() {
+            continue;
+        }
+        if post_off > u32::MAX as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "segment exceeds 4 GiB postings limit",
+            ));
+        }
+        varint_buf.clear();
+        encode_delta_varints(&ids, &mut varint_buf);
+        writer.write_all(&varint_buf)?;
+        dict.push((gram, post_off as u32, varint_buf.len() as u32));
+        post_off += varint_buf.len() as u64;
+    }
+
+    let dict_offset = SEGMENT_HEADER_LEN as u64 + post_off;
+    for &(gram, poff, plen) in &dict {
+        writer.write_all(&gram.to_le_bytes())?;
+        writer.write_all(&poff.to_le_bytes())?;
+        writer.write_all(&plen.to_le_bytes())?;
+    }
+    writer.flush()?;
+
+    let mut file = writer.into_inner().map_err(|e| e.into_error())?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; SEGMENT_HEADER_LEN];
+    header[0..8].copy_from_slice(SEGMENT_MAGIC);
+    header[8..12].copy_from_slice(&(dict.len() as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&0u32.to_le_bytes());
+    header[16..24].copy_from_slice(&dict_offset.to_le_bytes());
+    header[24..32].copy_from_slice(&(SEGMENT_HEADER_LEN as u64).to_le_bytes());
+    file.write_all(&header)?;
+    file.flush()?;
+    drop(file);
+
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 pub struct ContentIndex {
+    data_dir: PathBuf,
     pub docs: Vec<DocMeta>,
     pub path_to_doc: HashMap<String, u32>,
-    /// Inverted index: gram_key -> sorted unique doc_ids.
-    pub postings: HashMap<u64, Vec<u32>>,
+    /// Immutable disk-backed mmap inverted index segments (zero anonymous heap overhead).
+    segments: Vec<MmapSegment>,
+    next_segment_id: u64,
+    /// Small in-memory delta postings buffer for live edits since last segment flush.
+    mem_postings: HashMap<u64, Vec<u32>>,
+    mem_posting_count: usize,
     pub dirty: bool,
     pub stats: Arc<ContentStats>,
 }
 
 impl ContentIndex {
     pub fn new() -> Self {
+        Self::new_in_dir(Config::data_dir())
+    }
+
+    pub fn new_in_dir(data_dir: PathBuf) -> Self {
         Self {
+            data_dir,
             docs: Vec::new(),
             path_to_doc: HashMap::new(),
-            postings: HashMap::new(),
+            segments: Vec::new(),
+            next_segment_id: 1,
+            mem_postings: HashMap::new(),
+            mem_posting_count: 0,
             dirty: false,
             stats: Arc::new(ContentStats::new()),
         }
     }
 
-    pub fn snapshot_path() -> PathBuf {
-        Config::data_dir().join("content.bin")
+    fn meta_snapshot_path(&self) -> PathBuf {
+        self.data_dir.join("content_meta.bin")
+    }
+
+    fn segments_dir(&self) -> PathBuf {
+        self.data_dir.join("segments")
+    }
+
+    fn segment_path(&self, seg_id: u64) -> PathBuf {
+        self.segments_dir().join(format!("seg_{:06}.bin", seg_id))
     }
 
     pub fn text_cache_path(hash: &str) -> PathBuf {
         Config::data_dir().join("texts").join(format!("{}.lz4", hash))
     }
 
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    pub fn total_segment_bytes(&self) -> usize {
+        self.segments.iter().map(|s| s.byte_len()).sum()
+    }
+
+    pub fn advise_cold(&self) {
+        for seg in &self.segments {
+            seg.advise_cold();
+        }
+    }
+
     pub fn load_snapshot(&mut self) -> bool {
-        let path = Self::snapshot_path();
-        let bytes = match fs::read(&path) {
-            Ok(b) if b.len() > CONTENT_MAGIC.len() && &b[..8] == CONTENT_MAGIC => b,
+        let meta_path = self.meta_snapshot_path();
+        let bytes = match fs::read(&meta_path) {
+            Ok(b) if b.len() > CONTENT_META_MAGIC.len() && &b[..8] == CONTENT_META_MAGIC => b,
             _ => return false,
         };
         let decompressed = match lz4_flex::decompress_size_prepended(&bytes[8..]) {
             Ok(d) => d,
             Err(_) => return false,
         };
-        let snap: ContentSnapshot = match bincode::deserialize(&decompressed) {
+        let snap: ContentMetaSnapshot = match bincode::deserialize(&decompressed) {
             Ok(s) => s,
             Err(_) => return false,
         };
+
+        let mut loaded_segs = Vec::with_capacity(snap.segment_ids.len());
+        let mut live_seg_files: HashSet<String> = HashSet::new();
+        for seg_id in &snap.segment_ids {
+            let sp = self.segment_path(*seg_id);
+            match MmapSegment::open(*seg_id, &sp) {
+                Ok(seg) => {
+                    seg.advise_cold();
+                    if let Some(fname) = sp.file_name().and_then(|s| s.to_str()) {
+                        live_seg_files.insert(fname.to_string());
+                    }
+                    loaded_segs.push(seg);
+                }
+                Err(_) => return false,
+            }
+        }
+
+        // Clean up any orphaned segment files from interrupted runs & obsolete monolithic content.bin.
+        if let Ok(rd) = fs::read_dir(self.segments_dir()) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if !live_seg_files.contains(&name) {
+                    let _ = fs::remove_file(ent.path());
+                }
+            }
+        }
+        let legacy = self.data_dir.join("content.bin");
+        if legacy.exists() {
+            let _ = fs::remove_file(legacy);
+        }
+
         self.docs = snap.docs;
         self.path_to_doc.clear();
         let mut active_files = 0usize;
@@ -115,7 +461,12 @@ impl ContentIndex {
                 }
             }
         }
-        self.postings = snap.postings.into_iter().collect();
+        self.segments = loaded_segs;
+        self.next_segment_id = snap
+            .next_segment_id
+            .max(snap.segment_ids.iter().copied().max().unwrap_or(0) + 1);
+        self.mem_postings.clear();
+        self.mem_posting_count = 0;
         self.stats
             .indexed_files
             .store(active_files, Ordering::Relaxed);
@@ -126,53 +477,223 @@ impl ContentIndex {
         true
     }
 
-    pub fn save_snapshot(&mut self) -> std::io::Result<()> {
-        let path = Self::snapshot_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    fn write_meta_snapshot(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.data_dir)?;
+        let snap = ContentMetaSnapshot {
+            docs: self.docs.clone(),
+            segment_ids: self.segments.iter().map(|s| s.id).collect(),
+            next_segment_id: self.next_segment_id,
+        };
+        let raw = bincode::serialize(&snap)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let compressed = lz4_flex::compress_prepend_size(&raw);
+        let mut out = Vec::with_capacity(8 + compressed.len());
+        out.extend_from_slice(CONTENT_META_MAGIC);
+        out.extend_from_slice(&compressed);
+
+        let path = self.meta_snapshot_path();
+        let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+        fs::write(&tmp, &out)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Flush ONLY the small in-memory delta postings buffer to a new immutable mmap disk segment,
+    /// freeing heap RAM immediately without rewriting existing segments.
+    pub fn flush_mem_to_segment(&mut self) -> io::Result<bool> {
+        if self.mem_postings.is_empty() {
+            return Ok(false);
         }
-        // Compact out inactive docs & prune deleted doc_ids from postings on save.
-        let mut old_to_new: HashMap<u32, u32> = HashMap::new();
-        let mut new_docs = Vec::new();
+        let mut entries: Vec<(u64, Vec<u32>)> = std::mem::take(&mut self.mem_postings)
+            .into_iter()
+            .filter_map(|(gram, mut ids)| {
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.is_empty() {
+                    None
+                } else {
+                    Some((gram, ids))
+                }
+            })
+            .collect();
+        self.mem_postings.shrink_to_fit();
+        self.mem_posting_count = 0;
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        entries.sort_unstable_by_key(|(g, _)| *g);
+
+        let seg_id = self.next_segment_id;
+        self.next_segment_id += 1;
+        let seg_path = self.segment_path(seg_id);
+        write_segment_from_sorted_iter(&seg_path, entries.into_iter())?;
+        let seg = MmapSegment::open(seg_id, &seg_path)?;
+        seg.advise_cold();
+        self.segments.push(seg);
+        Ok(true)
+    }
+
+    fn needs_compaction(&self) -> bool {
+        if self.segments.len() >= COMPACT_MAX_SEGMENTS {
+            return true;
+        }
+        let total = self.docs.len();
+        let active = self.path_to_doc.len();
+        let dead = total.saturating_sub(active);
+        dead >= 64 && dead * 4 >= total
+    }
+
+    /// Streaming K-way merge of all disk segments + in-memory delta into 1 clean densely-remapped
+    /// segment, pruning all inactive/deleted doc_ids with tiny peak RAM (~dict size only).
+    pub fn compact_segments(&mut self) -> io::Result<()> {
+        let mut old_to_new = vec![u32::MAX; self.docs.len()];
+        let mut new_docs = Vec::with_capacity(self.path_to_doc.len());
         for d in &self.docs {
             if d.active {
                 let new_id = new_docs.len() as u32;
-                old_to_new.insert(d.id, new_id);
+                if (d.id as usize) < old_to_new.len() {
+                    old_to_new[d.id as usize] = new_id;
+                }
                 let mut cloned = d.clone();
                 cloned.id = new_id;
                 new_docs.push(cloned);
             }
         }
-        let mut new_postings: Vec<(u64, Vec<u32>)> = Vec::with_capacity(self.postings.len());
-        for (&gram, ids) in &self.postings {
-            let mut remapped: Vec<u32> = ids
-                .iter()
-                .filter_map(|old| old_to_new.get(old).copied())
-                .collect();
-            remapped.sort_unstable();
-            remapped.dedup();
-            if !remapped.is_empty() {
-                new_postings.push((gram, remapped));
+
+        let old_seg_ids: Vec<u64> = self.segments.iter().map(|s| s.id).collect();
+        let mut mem_sorted: Vec<(u64, Vec<u32>)> =
+            std::mem::take(&mut self.mem_postings).into_iter().collect();
+        self.mem_postings.shrink_to_fit();
+        self.mem_posting_count = 0;
+        mem_sorted.sort_unstable_by_key(|(g, _)| *g);
+
+        let new_seg = if new_docs.is_empty() {
+            None
+        } else {
+            let new_seg_id = self.next_segment_id;
+            self.next_segment_id += 1;
+            let new_seg_path = self.segment_path(new_seg_id);
+            let seg_dir = self.segments_dir();
+            fs::create_dir_all(&seg_dir)?;
+
+            let tmp = new_seg_path.with_extension(format!("bin.tmp.{}", std::process::id()));
+            let file = File::create(&tmp)?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            writer.write_all(&[0u8; SEGMENT_HEADER_LEN])?;
+
+            let num_segs = self.segments.len();
+            let mem_src = num_segs;
+            let mut seg_cursors = vec![0usize; num_segs];
+            let mut mem_cursor = 0usize;
+            let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(num_segs + 1);
+
+            for s in 0..num_segs {
+                if self.segments[s].num_terms > 0 {
+                    let (g, _, _) = self.segments[s].term_at(0);
+                    heap.push(Reverse((g, s)));
+                }
             }
-        }
+            if !mem_sorted.is_empty() {
+                heap.push(Reverse((mem_sorted[0].0, mem_src)));
+            }
 
-        let snap = ContentSnapshot {
-            docs: new_docs,
-            postings: new_postings,
+            let mut dict: Vec<(u64, u32, u32)> = Vec::new();
+            let mut raw_ids: Vec<u32> = Vec::with_capacity(256);
+            let mut merged_ids: Vec<u32> = Vec::with_capacity(256);
+            let mut varint_buf: Vec<u8> = Vec::with_capacity(512);
+            let mut post_off: u64 = 0;
+
+            while let Some(&Reverse((cur_gram, _))) = heap.peek() {
+                merged_ids.clear();
+                while let Some(&Reverse((g, src))) = heap.peek() {
+                    if g != cur_gram {
+                        break;
+                    }
+                    heap.pop();
+                    if src < num_segs {
+                        let pos = seg_cursors[src];
+                        let (_, poff, plen) = self.segments[src].term_at(pos);
+                        raw_ids.clear();
+                        decode_delta_varints(self.segments[src].posting_slice(poff, plen), &mut raw_ids);
+                        for &old_id in &raw_ids {
+                            if let Some(&new_id) = old_to_new.get(old_id as usize) {
+                                if new_id != u32::MAX {
+                                    merged_ids.push(new_id);
+                                }
+                            }
+                        }
+                        let next_pos = pos + 1;
+                        seg_cursors[src] = next_pos;
+                        if next_pos < self.segments[src].num_terms {
+                            let (ng, _, _) = self.segments[src].term_at(next_pos);
+                            heap.push(Reverse((ng, src)));
+                        }
+                    } else {
+                        let ids = &mem_sorted[mem_cursor].1;
+                        for &old_id in ids {
+                            if let Some(&new_id) = old_to_new.get(old_id as usize) {
+                                if new_id != u32::MAX {
+                                    merged_ids.push(new_id);
+                                }
+                            }
+                        }
+                        mem_cursor += 1;
+                        if mem_cursor < mem_sorted.len() {
+                            heap.push(Reverse((mem_sorted[mem_cursor].0, mem_src)));
+                        }
+                    }
+                }
+
+                merged_ids.sort_unstable();
+                merged_ids.dedup();
+                if !merged_ids.is_empty() {
+                    if post_off > u32::MAX as u64 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "compacted segment exceeds 4 GiB",
+                        ));
+                    }
+                    varint_buf.clear();
+                    encode_delta_varints(&merged_ids, &mut varint_buf);
+                    writer.write_all(&varint_buf)?;
+                    dict.push((cur_gram, post_off as u32, varint_buf.len() as u32));
+                    post_off += varint_buf.len() as u64;
+                }
+            }
+
+            let dict_offset = SEGMENT_HEADER_LEN as u64 + post_off;
+            for &(gram, poff, plen) in &dict {
+                writer.write_all(&gram.to_le_bytes())?;
+                writer.write_all(&poff.to_le_bytes())?;
+                writer.write_all(&plen.to_le_bytes())?;
+            }
+            writer.flush()?;
+
+            let mut file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut header = [0u8; SEGMENT_HEADER_LEN];
+            header[0..8].copy_from_slice(SEGMENT_MAGIC);
+            header[8..12].copy_from_slice(&(dict.len() as u32).to_le_bytes());
+            header[12..16].copy_from_slice(&0u32.to_le_bytes());
+            header[16..24].copy_from_slice(&dict_offset.to_le_bytes());
+            header[24..32].copy_from_slice(&(SEGMENT_HEADER_LEN as u64).to_le_bytes());
+            file.write_all(&header)?;
+            file.flush()?;
+            drop(file);
+
+            fs::rename(&tmp, &new_seg_path)?;
+            let seg = MmapSegment::open(new_seg_id, &new_seg_path)?;
+            seg.advise_cold();
+            Some(seg)
         };
-        let raw = bincode::serialize(&snap)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let compressed = lz4_flex::compress_prepend_size(&raw);
-        let mut out = Vec::with_capacity(8 + compressed.len());
-        out.extend_from_slice(CONTENT_MAGIC);
-        out.extend_from_slice(&compressed);
 
-        let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
-        fs::write(&tmp, &out)?;
-        fs::rename(&tmp, &path)?;
-
-        // Adopt compacted structures in memory too.
-        self.docs = snap.docs;
+        // Drop old mmap segments first, then adopt compacted state & persist metadata.
+        self.segments.clear();
+        if let Some(seg) = new_seg {
+            self.segments.push(seg);
+        }
+        self.docs = new_docs;
+        self.docs.shrink_to_fit();
         self.path_to_doc.clear();
         let mut active_docs = 0usize;
         for d in &self.docs {
@@ -181,13 +702,44 @@ impl ContentIndex {
                 active_docs += 1;
             }
         }
-        self.postings = snap.postings.into_iter().collect();
+        self.path_to_doc.shrink_to_fit();
         self.stats
             .indexed_files
             .store(self.docs.len(), Ordering::Relaxed);
         self.stats
             .indexed_documents
             .store(active_docs, Ordering::Relaxed);
+
+        self.write_meta_snapshot()?;
+
+        // Unlink obsolete segment files & legacy monolithic content.bin.
+        for old_id in old_seg_ids {
+            let _ = fs::remove_file(self.segment_path(old_id));
+        }
+        let legacy = self.data_dir.join("content.bin");
+        if legacy.exists() {
+            let _ = fs::remove_file(legacy);
+        }
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Persist dirty content index incrementally (flushing only delta postings into a tiny new
+    /// segment; full K-way compaction runs only when segment count or dead-doc ratio crosses threshold).
+    pub fn save_snapshot(&mut self) -> io::Result<()> {
+        if self.needs_compaction() {
+            return self.compact_segments();
+        }
+        let _ = self.flush_mem_to_segment()?;
+        if self.needs_compaction() {
+            return self.compact_segments();
+        }
+        self.write_meta_snapshot()?;
+        self.advise_cold();
+        let legacy = self.data_dir.join("content.bin");
+        if legacy.exists() {
+            let _ = fs::remove_file(legacy);
+        }
         self.dirty = false;
         Ok(())
     }
@@ -205,6 +757,27 @@ impl ContentIndex {
                 }
             }
         }
+    }
+
+    /// Deactivate any indexed docs that are no longer in the current eligible path set
+    /// (deleted while daemon was stopped, newly excluded in config.toml, or out of content_roots).
+    pub fn prune_missing_paths(&mut self, eligible_paths: &HashSet<String>) -> usize {
+        let mut pruned = 0usize;
+        for d in &mut self.docs {
+            if d.active && !eligible_paths.contains(&d.path) {
+                d.active = false;
+                self.path_to_doc.remove(&d.path);
+                self.stats.indexed_files.fetch_sub(1, Ordering::Relaxed);
+                if d.is_document {
+                    self.stats.indexed_documents.fetch_sub(1, Ordering::Relaxed);
+                }
+                pruned += 1;
+            }
+        }
+        if pruned > 0 {
+            self.dirty = true;
+        }
+        pruned
     }
 
     pub fn upsert_extracted(
@@ -247,9 +820,10 @@ impl ContentIndex {
         });
         self.path_to_doc.insert(path, id);
         for g in grams {
-            let list = self.postings.entry(g).or_default();
+            let list = self.mem_postings.entry(g).or_default();
             if list.last().copied() != Some(id) {
                 list.push(id);
+                self.mem_posting_count += 1;
             }
         }
         self.stats.indexed_files.fetch_add(1, Ordering::Relaxed);
@@ -270,24 +844,31 @@ impl ContentIndex {
     }
 
     /// Background incremental indexing pass over eligible files in FileIndex under `content_roots`.
+    /// Also prunes stale/deleted/newly-excluded docs from the content index.
     pub fn run_indexing_pass(
         content_lock: &Arc<RwLock<ContentIndex>>,
         file_lock: &Arc<RwLock<FileIndex>>,
         content_roots: &[PathBuf],
         cfg: &Config,
+        save_immediately: bool,
     ) {
         if !cfg.content_enabled {
             return;
         }
         let text_exts = cfg.text_ext_set();
         let doc_exts = cfg.doc_ext_set();
+        let low_names: HashSet<&str> = cfg.low_priority_names.iter().map(|s| s.as_str()).collect();
         let root_strs: Vec<String> = content_roots
             .iter()
             .map(|p| normalize_single_path(&p.to_string_lossy()))
             .collect();
 
-        // 1. Collect candidate files that are new or modified since last content index.
-        let candidates: Vec<(String, String, String, i64, u64, bool, bool)> = {
+        // 1. Collect all currently eligible paths and the subset needing (re-)indexing.
+        let (fidx_has_entries, eligible_paths, candidates): (
+            bool,
+            HashSet<String>,
+            Vec<(String, String, String, i64, u64, bool, bool)>,
+        ) = {
             let fidx = match file_lock.read() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -296,43 +877,52 @@ impl ContentIndex {
                 Ok(g) => g,
                 Err(_) => return,
             };
+            let mut eligible = HashSet::new();
             let mut list = Vec::new();
-            for e in &fidx.entries {
-                if e.is_deleted() || e.is_dir() || e.is_low_priority() || e.is_hidden() {
-                    continue;
+            fidx.for_each_file_under(content_roots, |_id, path, name, ext_lower, size, mtime, _flags| {
+                if !root_strs.is_empty() && !matches_any_folder(path, &root_strs) {
+                    return;
                 }
-                if !root_strs.is_empty() && !matches_any_folder(&e.path, &root_strs) {
-                    continue;
+                if cfg.is_path_hidden_or_low_priority(Path::new(path), content_roots, &low_names) {
+                    return;
                 }
-                let is_doc = cfg.content_documents && doc_exts.contains(&e.ext_lower);
-                let is_txt = text_exts.contains(&e.ext_lower);
+                let is_doc = cfg.content_documents && doc_exts.contains(ext_lower);
+                let is_txt = text_exts.contains(ext_lower);
                 if !is_doc && !is_txt {
-                    continue;
+                    return;
                 }
                 let max_sz = if is_doc {
                     cfg.max_document_bytes
                 } else {
                     cfg.max_text_bytes
                 };
-                if e.size == 0 || e.size > max_sz {
-                    continue;
+                if size == 0 || size > max_sz {
+                    return;
                 }
-                if cidx.needs_index(&e.path, e.mtime, e.size) {
+                eligible.insert(path.to_string());
+                if cidx.needs_index(path, mtime, size) {
                     list.push((
-                        e.path.clone(),
-                        e.name.clone(),
-                        e.ext_lower.clone(),
-                        e.mtime,
-                        e.size,
+                        path.to_string(),
+                        name.to_string(),
+                        ext_lower.to_string(),
+                        mtime,
+                        size,
                         is_doc,
-                        e.is_low_priority(),
+                        false,
                     ));
                 }
-            }
+            });
             // Index newest files first so recent work is immediately searchable!
             list.sort_unstable_by(|a, b| b.3.cmp(&a.3));
-            list
+            (fidx.active_count > 0, eligible, list)
         };
+
+        // 2. Prune stale/deleted/newly-excluded docs so content.bin never accumulates zombies.
+        if fidx_has_entries {
+            if let Ok(mut cidx) = content_lock.write() {
+                cidx.prune_missing_paths(&eligible_paths);
+            }
+        }
 
         let stats = {
             let cidx = content_lock.read().unwrap();
@@ -340,6 +930,13 @@ impl ContentIndex {
         };
         stats.pending.store(candidates.len(), Ordering::Relaxed);
         if candidates.is_empty() {
+            if save_immediately {
+                if let Ok(mut cidx) = content_lock.write() {
+                    if cidx.dirty {
+                        let _ = cidx.save_snapshot();
+                    }
+                }
+            }
             return;
         }
         stats.reading.store(true, Ordering::Relaxed);
@@ -415,6 +1012,11 @@ impl ContentIndex {
                 for (path, name, ext, mtime, size, is_doc, low, hash, grams) in results {
                     cidx.upsert_extracted(path, name, ext, mtime, size, is_doc, low, hash, grams);
                 }
+                // Spill in-memory delta postings to an immutable disk segment once threshold is hit
+                // so peak RAM stays tiny even during cold initial indexing of huge directory trees.
+                if cidx.mem_posting_count >= MEM_POSTING_FLUSH_THRESHOLD {
+                    let _ = cidx.flush_mem_to_segment();
+                }
             }
             let prev = stats.pending.load(Ordering::Relaxed);
             stats
@@ -425,21 +1027,44 @@ impl ContentIndex {
         stats.pending.store(0, Ordering::Relaxed);
         stats.reading.store(false, Ordering::Relaxed);
 
-        if let Ok(mut cidx) = content_lock.write() {
-            if cidx.dirty {
-                let _ = cidx.save_snapshot();
+        if save_immediately {
+            if let Ok(mut cidx) = content_lock.write() {
+                if cidx.dirty {
+                    let _ = cidx.save_snapshot();
+                }
             }
         }
     }
 
     pub fn index_single_path(
         content_lock: &Arc<RwLock<ContentIndex>>,
-        file_lock: &Arc<RwLock<FileIndex>>,
+        _file_lock: &Arc<RwLock<FileIndex>>,
         path: &Path,
+        content_roots: &[PathBuf],
         cfg: &Config,
     ) {
+        if !cfg.content_enabled {
+            return;
+        }
         let path_str = normalize_single_path(&path.to_string_lossy());
         if !path.is_file() {
+            if let Ok(mut cidx) = content_lock.write() {
+                cidx.remove_path(&path_str);
+            }
+            return;
+        }
+        let root_strs: Vec<String> = content_roots
+            .iter()
+            .map(|p| normalize_single_path(&p.to_string_lossy()))
+            .collect();
+        if !root_strs.is_empty() && !matches_any_folder(&path_str, &root_strs) {
+            if let Ok(mut cidx) = content_lock.write() {
+                cidx.remove_path(&path_str);
+            }
+            return;
+        }
+        let low_names: HashSet<&str> = cfg.low_priority_names.iter().map(|s| s.as_str()).collect();
+        if cfg.is_path_hidden_or_low_priority(path, content_roots, &low_names) {
             if let Ok(mut cidx) = content_lock.write() {
                 cidx.remove_path(&path_str);
             }
@@ -461,19 +1086,22 @@ impl ContentIndex {
             cfg.max_text_bytes
         };
         if meta.len() == 0 || meta.len() > max_sz {
+            if let Ok(mut cidx) = content_lock.write() {
+                cidx.remove_path(&path_str);
+            }
             return;
         }
-        let low_priority = file_lock
-            .read()
-            .ok()
-            .and_then(|f| f.path_to_id.get(&path_str).copied().map(|id| f.entries[id as usize].is_low_priority()))
-            .unwrap_or(false);
+        let mtime = std::os::unix::fs::MetadataExt::mtime(&meta);
+        let size = meta.len();
+        if let Ok(cidx) = content_lock.read() {
+            if !cidx.needs_index(&path_str, mtime, size) {
+                return;
+            }
+        }
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path_str.clone());
-        let mtime = std::os::unix::fs::MetadataExt::mtime(&meta);
-        let size = meta.len();
 
         let Ok(extracted) = extract_file(path, cfg) else {
             return;
@@ -491,7 +1119,7 @@ impl ContentIndex {
             String::new()
         };
         if let Ok(mut cidx) = content_lock.write() {
-            cidx.upsert_extracted(path_str, name, ext, mtime, size, is_doc, low_priority, hash, grams);
+            cidx.upsert_extracted(path_str, name, ext, mtime, size, is_doc, false, hash, grams);
         }
     }
 
@@ -564,49 +1192,49 @@ impl ContentIndex {
         let doc_exts = cfg.doc_ext_set();
         let mut extras: Vec<DocMeta> = Vec::new();
         let extra_cap = if !folder_filters.is_empty() { 256 } else { 48 };
-        for e in &file_index.entries {
-            if e.is_deleted() || e.is_dir() {
-                continue;
+        let walk_roots: Vec<PathBuf> = folder_filters.iter().map(PathBuf::from).collect();
+        file_index.for_each_file_under(&walk_roots, |_id, path, name, ext_lower, size, mtime, flags| {
+            if self.path_to_doc.contains_key(path) || indexed_paths.contains(path) {
+                return;
             }
-            if self.path_to_doc.contains_key(&e.path) || indexed_paths.contains(&e.path) {
-                continue;
-            }
+            let is_low = (flags & FLAG_LOW_PRIORITY) != 0;
+            let is_hidden = (flags & FLAG_HIDDEN) != 0;
             if !folder_filters.is_empty() {
-                if !matches_any_folder(&e.path, &folder_filters) {
-                    continue;
+                if !matches_any_folder(path, &folder_filters) {
+                    return;
                 }
-            } else if e.is_low_priority() || e.is_hidden() {
-                continue;
+            } else if is_low || is_hidden {
+                return;
             }
-            let is_doc = cfg.content_documents && doc_exts.contains(&e.ext_lower);
-            let is_txt = text_exts.contains(&e.ext_lower);
+            let is_doc = cfg.content_documents && doc_exts.contains(ext_lower);
+            let is_txt = text_exts.contains(ext_lower);
             if !is_doc && !is_txt {
-                continue;
+                return;
             }
-            if !parsed.matches_file_filter(&e.name, &e.ext_lower) {
-                continue;
+            if !parsed.matches_file_filter(name, ext_lower) {
+                return;
             }
             let max_sz = if is_doc {
                 cfg.max_document_bytes
             } else {
                 cfg.max_text_bytes
             };
-            if e.size == 0 || e.size > max_sz {
-                continue;
+            if size == 0 || size > max_sz {
+                return;
             }
             extras.push(DocMeta {
                 id: u32::MAX,
-                path: e.path.clone(),
-                name: e.name.clone(),
-                ext_lower: e.ext_lower.clone(),
-                mtime: e.mtime,
-                size: e.size,
+                path: path.to_string(),
+                name: name.to_string(),
+                ext_lower: ext_lower.to_string(),
+                mtime,
+                size,
                 is_document: is_doc,
-                low_priority: e.is_low_priority(),
+                low_priority: is_low,
                 text_hash: String::new(),
                 active: true,
             });
-        }
+        });
         extras.sort_unstable_by(|a, b| b.mtime.cmp(&a.mtime));
         extras.truncate(extra_cap);
         candidate_metas.extend(extras);
@@ -810,18 +1438,51 @@ impl ContentIndex {
         })
     }
 
-    fn intersect_grams(&self, grams: &[u64]) -> Option<Vec<u32>> {
-        let mut lists: Vec<&Vec<u32>> = Vec::with_capacity(grams.len());
-        for g in grams {
-            match self.postings.get(g) {
-                Some(l) if !l.is_empty() => lists.push(l),
-                _ => return None,
-            }
+    fn decode_gram_ids(&self, gram: u64, out: &mut Vec<u32>) {
+        out.clear();
+        for seg in &self.segments {
+            seg.decode_gram(gram, out);
         }
-        lists.sort_by_key(|l| l.len());
-        let mut cur = lists[0].clone();
-        for next in &lists[1..] {
-            cur = intersect_sorted(&cur, next);
+        if let Some(mem) = self.mem_postings.get(&gram) {
+            out.extend_from_slice(mem);
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    fn intersect_grams(&self, grams: &[u64]) -> Option<Vec<u32>> {
+        if grams.is_empty() {
+            return None;
+        }
+        // Estimate posting byte sizes via O(log N) binary search across mmap dicts first
+        // so we early-exit on missing grams and decode the rarest gram first.
+        let mut ranked: Vec<(usize, u64)> = Vec::with_capacity(grams.len());
+        for &g in grams {
+            let mut est = 0usize;
+            for seg in &self.segments {
+                if let Some((_, plen)) = seg.find_gram(g) {
+                    est += plen as usize;
+                }
+            }
+            if let Some(mem) = self.mem_postings.get(&g) {
+                est += mem.len() * 2;
+            }
+            if est == 0 {
+                return None;
+            }
+            ranked.push((est, g));
+        }
+        ranked.sort_unstable_by_key(|&(est, _)| est);
+
+        let mut cur = Vec::new();
+        self.decode_gram_ids(ranked[0].1, &mut cur);
+        if cur.is_empty() {
+            return None;
+        }
+        let mut next_buf = Vec::new();
+        for &(_, g) in &ranked[1..] {
+            self.decode_gram_ids(g, &mut next_buf);
+            cur = intersect_sorted(&cur, &next_buf);
             if cur.is_empty() {
                 return None;
             }
@@ -1323,4 +1984,167 @@ pub struct ReadFileTextResponse {
     pub start_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_line: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_missing_paths_deactivates_stale_docs_and_updates_stats() {
+        let mut idx = ContentIndex::new();
+        idx.upsert_extracted(
+            "/w/keep.rs".into(),
+            "keep.rs".into(),
+            "rs".into(),
+            100,
+            50,
+            false,
+            false,
+            String::new(),
+            vec![1, 2],
+        );
+        idx.upsert_extracted(
+            "/w/stale.pdf".into(),
+            "stale.pdf".into(),
+            "pdf".into(),
+            100,
+            500,
+            true,
+            false,
+            "abc".into(),
+            vec![2, 3],
+        );
+        idx.dirty = false;
+
+        let mut eligible = HashSet::new();
+        eligible.insert("/w/keep.rs".to_string());
+
+        let pruned = idx.prune_missing_paths(&eligible);
+        assert_eq!(pruned, 1);
+        assert!(idx.dirty);
+        assert_eq!(idx.stats.indexed_files.load(Ordering::Relaxed), 1);
+        assert_eq!(idx.stats.indexed_documents.load(Ordering::Relaxed), 0);
+        assert!(idx.path_to_doc.contains_key("/w/keep.rs"));
+        assert!(!idx.path_to_doc.contains_key("/w/stale.pdf"));
+
+        // Second prune with no changes does not re-dirty
+        idx.dirty = false;
+        assert_eq!(idx.prune_missing_paths(&eligible), 0);
+        assert!(!idx.dirty);
+    }
+
+    #[test]
+    fn index_single_path_skips_hidden_low_priority_and_unchanged() {
+        let tmp = std::env::temp_dir().join(format!("linshun_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::create_dir_all(tmp.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(tmp.join(".git")).unwrap();
+
+        let good = tmp.join("src/a.rs");
+        let hidden = tmp.join(".hidden.rs");
+        let nm = tmp.join("node_modules/pkg/b.js");
+        let gitf = tmp.join(".git/config");
+        fs::write(&good, "fn hello_linshun() {}").unwrap();
+        fs::write(&hidden, "fn secret() {}").unwrap();
+        fs::write(&nm, "console.log('hi');").unwrap();
+        fs::write(&gitf, "[core]\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.exclude_paths
+            .retain(|p| !tmp.starts_with(p));
+        let excluded_dir = tmp.join("excluded_sub");
+        fs::create_dir_all(&excluded_dir).unwrap();
+        let excluded_file = excluded_dir.join("skip.rs");
+        fs::write(&excluded_file, "fn skip_me() {}").unwrap();
+        cfg.exclude_paths.push(excluded_dir);
+
+        let roots = vec![tmp.clone()];
+        let c_lock = Arc::new(RwLock::new(ContentIndex::new()));
+        let f_lock = Arc::new(RwLock::new(FileIndex::new()));
+
+        ContentIndex::index_single_path(&c_lock, &f_lock, &hidden, &roots, &cfg);
+        ContentIndex::index_single_path(&c_lock, &f_lock, &nm, &roots, &cfg);
+        ContentIndex::index_single_path(&c_lock, &f_lock, &gitf, &roots, &cfg);
+        ContentIndex::index_single_path(&c_lock, &f_lock, &excluded_file, &roots, &cfg);
+        assert_eq!(c_lock.read().unwrap().stats.indexed_files.load(Ordering::Relaxed), 0);
+        assert!(!c_lock.read().unwrap().dirty);
+
+        ContentIndex::index_single_path(&c_lock, &f_lock, &good, &roots, &cfg);
+        assert_eq!(c_lock.read().unwrap().stats.indexed_files.load(Ordering::Relaxed), 1);
+        assert!(c_lock.read().unwrap().dirty);
+
+        // Re-indexing unchanged file does not flip dirty back to true
+        c_lock.write().unwrap().dirty = false;
+        ContentIndex::index_single_path(&c_lock, &f_lock, &good, &roots, &cfg);
+        assert!(!c_lock.read().unwrap().dirty);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn delta_varint_roundtrip() {
+        let cases = [
+            vec![],
+            vec![0u32],
+            vec![42u32],
+            vec![0, 1, 2, 5, 133, 16384, 100_000, 1_000_000, u32::MAX - 1],
+        ];
+        for ids in cases {
+            let mut buf = Vec::new();
+            encode_delta_varints(&ids, &mut buf);
+            let mut decoded = Vec::new();
+            decode_delta_varints(&buf, &mut decoded);
+            assert_eq!(ids, decoded);
+        }
+    }
+
+    #[test]
+    fn mmap_segments_query_compaction_and_reload() {
+        let tmp = std::env::temp_dir().join(format!("linshun_seg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut idx = ContentIndex::new_in_dir(tmp.clone());
+        let g1 = extract_unique_grams("hello rust mmap segment");
+        let g2 = extract_unique_grams("hello world delta varint");
+        let g3 = extract_unique_grams("中文倒排测试 mmap");
+
+        idx.upsert_extracted("/a.rs".into(), "a.rs".into(), "rs".into(), 10, 100, false, false, String::new(), g1);
+        idx.flush_mem_to_segment().unwrap();
+        assert_eq!(idx.segment_count(), 1);
+        assert!(idx.mem_postings.is_empty());
+
+        idx.upsert_extracted("/b.rs".into(), "b.rs".into(), "rs".into(), 11, 100, false, false, String::new(), g2);
+        idx.flush_mem_to_segment().unwrap();
+        assert_eq!(idx.segment_count(), 2);
+
+        // Keep /c.md in mem_postings and test cross-segment + mem query
+        idx.upsert_extracted("/c.md".into(), "c.md".into(), "md".into(), 12, 100, false, false, String::new(), g3);
+        let q_mmap = extract_query_grams("mmap");
+        let hits = idx.intersect_grams(&q_mmap).unwrap();
+        assert_eq!(hits.len(), 2); // /a.rs (seg 1) and /c.md (mem)
+
+        // Delete /a.rs, compact all segments + mem into 1 clean segment
+        idx.remove_path("/a.rs");
+        idx.compact_segments().unwrap();
+        assert_eq!(idx.segment_count(), 1);
+        assert_eq!(idx.docs.len(), 2); // /b.rs and /c.md densely remapped to 0, 1
+        let hits_after = idx.intersect_grams(&q_mmap).unwrap();
+        assert_eq!(hits_after.len(), 1);
+        assert_eq!(idx.docs[hits_after[0] as usize].path, "/c.md");
+
+        // Reload cleanly from disk metadata + mmap segment
+        let mut reloaded = ContentIndex::new_in_dir(tmp.clone());
+        assert!(reloaded.load_snapshot());
+        assert_eq!(reloaded.segment_count(), 1);
+        assert_eq!(reloaded.stats.indexed_files.load(Ordering::Relaxed), 2);
+        let q_zh = extract_query_grams("倒排");
+        let zh_hits = reloaded.intersect_grams(&q_zh).unwrap();
+        assert_eq!(zh_hits.len(), 1);
+        assert_eq!(reloaded.docs[zh_hits[0] as usize].path, "/c.md");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

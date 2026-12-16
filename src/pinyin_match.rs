@@ -39,112 +39,116 @@ pub fn is_pinyin_term(term: &str) -> bool {
     has_alpha
 }
 
-/// Compact per-character syllable representations for a filename containing Han characters.
-/// Non-Han ASCII alphanumeric chars are kept as a single 1-char syllable so mixed names like
-/// "2026年报" match "2026nb" or "2026nianbao".
-#[derive(Debug, Clone)]
-pub struct PinyinName {
-    /// Each slot corresponds to one character of the name (skipping separators if needed via transitions).
-    /// Up to 3 distinct readings per Han character.
-    slots: Vec<Vec<String>>,
-    /// Fast initial-letter string (first reading of each slot) for rapid pre-check.
-    initials: String,
+#[derive(Clone, Copy)]
+enum Slot {
+    /// Up to 3 distinct static lowercase pinyin readings for a Han character.
+    Han([&'static str; 3], u8),
+    /// Single lowercase ASCII alphanumeric byte.
+    Ascii(u8),
+    /// Punctuation/space boundary that can be skipped once a match has started.
+    Sep,
 }
 
-impl PinyinName {
-    pub fn build(name: &str) -> Option<Self> {
-        if !has_han(name) {
-            return None;
-        }
-        let mut slots = Vec::with_capacity(name.chars().count());
-        let mut initials = String::new();
-        for ch in name.chars() {
-            if let Some(multi) = ch.to_pinyin_multi() {
-                let mut opts: Vec<String> = Vec::with_capacity(3);
-                for py in multi {
-                    let s = py.plain().to_ascii_lowercase();
-                    if !s.is_empty() && !opts.contains(&s) {
-                        opts.push(s);
-                        if opts.len() >= 3 {
-                            break;
-                        }
+/// Zero-persistent-RAM on-demand Chinese pinyin matcher against a filename containing Han chars.
+/// Supports initials ("bg" -> "报告"), full pinyin ("baogao"), and mixed prefixes ("bgao", "2026nb").
+/// Uses static `&'static str` readings from the `pinyin` crate with zero per-char `String` allocations.
+pub fn matches_pinyin(name: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let q = query_lower.as_bytes();
+    let mut slots: Vec<Slot> = Vec::with_capacity(32);
+
+    for ch in name.chars() {
+        if let Some(multi) = ch.to_pinyin_multi() {
+            let mut arr = [""; 3];
+            let mut len = 0u8;
+            for py in multi {
+                let s = py.plain();
+                if !s.is_empty() && !arr[..len as usize].contains(&s) {
+                    arr[len as usize] = s;
+                    len += 1;
+                    if len >= 3 {
+                        break;
                     }
                 }
-                if !opts.is_empty() {
-                    if let Some(first) = opts[0].chars().next() {
-                        initials.push(first);
-                    }
-                    slots.push(opts);
+            }
+            if len > 0 {
+                slots.push(Slot::Han(arr, len));
+                continue;
+            }
+        }
+        if ch.is_ascii_alphanumeric() {
+            slots.push(Slot::Ascii(ch.to_ascii_lowercase() as u8));
+        } else {
+            slots.push(Slot::Sep);
+        }
+    }
+
+    let n = slots.len();
+    for start in 0..n {
+        if matches!(slots[start], Slot::Sep) {
+            continue;
+        }
+        if match_from(&slots, start, q, 0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_from(slots: &[Slot], slot_idx: usize, q: &[u8], q_pos: usize) -> bool {
+    if q_pos >= q.len() {
+        return true;
+    }
+    if slot_idx >= slots.len() {
+        return false;
+    }
+    let rem = &q[q_pos..];
+    match slots[slot_idx] {
+        Slot::Sep => match_from(slots, slot_idx + 1, q, q_pos),
+        Slot::Ascii(b) => {
+            if b != rem[0] {
+                return false;
+            }
+            match_from(slots, slot_idx + 1, q, q_pos + 1)
+        }
+        Slot::Han(arr, len) => {
+            for &syl in &arr[..len as usize] {
+                let sb = syl.as_bytes();
+                if sb.is_empty() || sb[0] != rem[0] {
                     continue;
                 }
+                // Case 1: remaining query is a prefix of this syllable (e.g. "baog" at "g" -> "gao").
+                if sb.starts_with(rem) {
+                    return true;
+                }
+                // Case 2: full syllable matches prefix of remaining query.
+                if rem.starts_with(sb) && match_from(slots, slot_idx + 1, q, q_pos + sb.len()) {
+                    return true;
+                }
+                // Case 3: initial letter match -> advance by 1 byte.
+                if sb.len() > 1 && match_from(slots, slot_idx + 1, q, q_pos + 1) {
+                    return true;
+                }
             }
-            if ch.is_ascii_alphanumeric() {
-                let lower = ch.to_ascii_lowercase();
-                initials.push(lower);
-                slots.push(vec![lower.to_string()]);
-            } else {
-                // Keep separator boundary as empty marker (allows skipping punctuation between words)
-                slots.push(Vec::new());
-            }
+            false
         }
-        Some(Self { slots, initials })
     }
+}
 
-    /// Match a lowercase ASCII pinyin query against any starting position in this name.
-    /// Supports initials ("bg" -> "报告"), full pinyin ("baogao"), and mixed prefix ("bgao", "baog").
-    pub fn matches(&self, query_lower: &str) -> bool {
-        if query_lower.is_empty() {
-            return true;
-        }
-        if self.initials.contains(query_lower) {
-            return true;
-        }
-        let q = query_lower.as_bytes();
-        let n = self.slots.len();
-        for start in 0..n {
-            if self.slots[start].is_empty() {
-                continue;
-            }
-            if self.match_from(start, q, 0) {
-                return true;
-            }
-        }
-        false
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn match_from(&self, slot_idx: usize, q: &[u8], q_pos: usize) -> bool {
-        if q_pos >= q.len() {
-            return true;
-        }
-        if slot_idx >= self.slots.len() {
-            return false;
-        }
-        let opts = &self.slots[slot_idx];
-        if opts.is_empty() {
-            // Skip punctuation/spaces transparently once matching has started.
-            return self.match_from(slot_idx + 1, q, q_pos);
-        }
-        let rem = &q[q_pos..];
-        for syl in opts {
-            let sb = syl.as_bytes();
-            if sb.is_empty() || sb[0] != rem[0] {
-                continue;
-            }
-            // Case 1: entire remaining query is a prefix of this syllable (e.g. "baog" at "g" -> "gao").
-            if sb.starts_with(rem) {
-                return true;
-            }
-            // Case 2: full syllable matches a prefix of remaining query -> advance by full syllable.
-            if rem.starts_with(sb) && self.match_from(slot_idx + 1, q, q_pos + sb.len()) {
-                return true;
-            }
-            // Case 3: initial letter match -> advance by 1 char.
-            if sb.len() > 1 && self.match_from(slot_idx + 1, q, q_pos + 1) {
-                return true;
-            }
-            // Case 4: partial prefix of syllable (len >= 2) followed by next syllable? Usually not needed,
-            // standard Chinese input uses either initial or full syllable; Case 1 already handles final partial syllable.
-        }
-        false
+    #[test]
+    fn pinyin_matches_initials_full_and_mixed() {
+        assert!(matches_pinyin("2026年度报告.pdf", "bg"));
+        assert!(matches_pinyin("2026年度报告.pdf", "baogao"));
+        assert!(matches_pinyin("2026年度报告.pdf", "ndbg"));
+        assert!(matches_pinyin("2026年度报告.pdf", "2026ndbg"));
+        assert!(matches_pinyin("2026年度报告.pdf", "bgao"));
+        assert!(matches_pinyin("2026年度报告.pdf", "baog"));
+        assert!(!matches_pinyin("2026年度报告.pdf", "xyz"));
     }
 }

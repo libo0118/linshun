@@ -63,7 +63,7 @@ agy plugin list --json
 - Antigravity plugin directory: `~/.gemini/config/plugins/linshun/` (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `assets/logo.svg`, `bin/linshun`)
 - CLI symlink: `~/.local/bin/linshun`
 - Config file (auto-created on first run): `~/.config/linshun/config.toml`
-- Index snapshots & extracted document cache: `~/.local/share/linshun/` (`index.bin`, `content.bin`, `texts/`)
+- Index snapshots & extracted document cache: `~/.local/share/linshun/` (`index.bin`, `content_meta.bin`, `segments/`, `texts/`)
 - Unix Domain Socket: `$XDG_RUNTIME_DIR/linshun.sock` (fallback `~/.local/share/linshun/linshun.sock`)
 - Optional systemd user unit: `~/.config/systemd/user/linshun.service`
 
@@ -79,7 +79,9 @@ agy plugin list --json
   - Word (`.docx`): paragraph text
   - Excel (`.xlsx`): `[sheet Name]` + `[row N]`
   - PowerPoint (`.pptx`): `[slide N]`
-- **Real-time `inotify` watcher + atomic LZ4 snapshots**: BFS shallow-first directory watching, dynamic new-directory tracking, instant restarts from disk snapshots.
+- **Ultra-low-memory compact index (~44 MiB RSS for 630k+ files)**: Deduplicated UTF-8 `NamePool` arena + 32 B/entry hot-cold columnar `FileIndex` with intrusive tree links and zero-persistent-RAM static-table Chinese Pinyin matching.
+- **Disk-backed `mmap` segmented content index (`LNSEG001`)**: Delta+varint compressed postings in immutable read-only `mmap` segments with binary-searched 16 B dictionaries, incremental delta segment flushes, streaming K-way merge compaction, stale-doc pruning, and idle `madvise(MADV_DONTNEED)` page release.
+- **SSD-friendly persistence & `inotify` watcher**: Configurable `snapshot_flush_interval_secs` (default 1800s), fingerprint-based no-op snapshot skip, `SIGTERM`/`SIGINT` graceful flush, and BFS directory watching skipping hidden/low-priority subdirs.
 
 ## MCP Tools
 

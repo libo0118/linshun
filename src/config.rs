@@ -37,6 +37,8 @@ pub struct Config {
     pub max_watch_dirs: usize,
     /// Periodic reconcile interval in seconds (default 900s = 15 min).
     pub reconcile_interval_secs: u64,
+    /// Periodic on-disk snapshot flush interval in seconds when dirty (default 1800s = 30 min).
+    pub snapshot_flush_interval_secs: u64,
     /// Number of threads for background content indexing (0 = auto, 1/4 CPU cores).
     pub content_threads: usize,
 }
@@ -131,6 +133,7 @@ impl Default for Config {
             max_extracted_chars: 2_000_000,
             max_watch_dirs: 100_000,
             reconcile_interval_secs: 900,
+            snapshot_flush_interval_secs: 1800,
             content_threads: 0,
         }
     }
@@ -239,6 +242,42 @@ impl Config {
         false
     }
 
+    /// Returns true if `path` is excluded, under `low_priority_prefixes`, or has any hidden /
+    /// `low_priority_names` component relative to the longest matching `content_roots` prefix.
+    /// Checking relative to `content_roots` ensures explicitly configured dot-roots (e.g.
+    /// `~/.gemini/config`) remain indexable while dotfiles/dirs *inside* them (`.git`, `.env`,
+    /// `node_modules`, etc.) are filtered out.
+    pub fn is_path_hidden_or_low_priority(
+        &self,
+        path: &Path,
+        content_roots: &[PathBuf],
+        low_set: &HashSet<&str>,
+    ) -> bool {
+        if self.is_excluded(path) {
+            return true;
+        }
+        for pref in &self.low_priority_prefixes {
+            if path == pref || path.starts_with(pref) {
+                return true;
+            }
+        }
+        let rel_path: &Path = content_roots
+            .iter()
+            .filter(|r| path.starts_with(r))
+            .max_by_key(|r| r.as_os_str().len())
+            .and_then(|r| path.strip_prefix(r).ok())
+            .unwrap_or(path);
+        for comp in rel_path.components() {
+            if let std::path::Component::Normal(os_name) = comp {
+                let name = os_name.to_string_lossy();
+                if (name.starts_with('.') && name.len() > 1) || low_set.contains(name.as_ref()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn text_ext_set(&self) -> HashSet<String> {
         self.text_extensions
             .iter()
@@ -261,5 +300,63 @@ impl Config {
             .map(|n| n.get())
             .unwrap_or(2);
         (cores / 4).max(1).min(4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_default_snapshot_flush_interval() {
+        let cfg: Config = toml::from_str("reconcile_interval_secs = 1200\n").unwrap();
+        assert_eq!(cfg.reconcile_interval_secs, 1200);
+        assert_eq!(cfg.snapshot_flush_interval_secs, 1800);
+
+        let cfg2: Config =
+            toml::from_str("snapshot_flush_interval_secs = 3600\n").unwrap();
+        assert_eq!(cfg2.snapshot_flush_interval_secs, 3600);
+    }
+
+    #[test]
+    fn path_hidden_or_low_priority_respects_explicit_dot_content_roots() {
+        let mut cfg = Config::default();
+        cfg.exclude_paths.push(PathBuf::from("/home/u/work/_local"));
+        let roots = vec![
+            PathBuf::from("/home/u/work"),
+            PathBuf::from("/home/u/.gemini/config"),
+        ];
+        let low_set: HashSet<&str> = cfg.low_priority_names.iter().map(|s| s.as_str()).collect();
+
+        assert!(!cfg.is_path_hidden_or_low_priority(
+            Path::new("/home/u/.gemini/config/plugins/a.rs"),
+            &roots,
+            &low_set
+        ));
+        assert!(cfg.is_path_hidden_or_low_priority(
+            Path::new("/home/u/.gemini/config/.git/HEAD"),
+            &roots,
+            &low_set
+        ));
+        assert!(cfg.is_path_hidden_or_low_priority(
+            Path::new("/home/u/work/app/node_modules/pkg/index.js"),
+            &roots,
+            &low_set
+        ));
+        assert!(cfg.is_path_hidden_or_low_priority(
+            Path::new("/home/u/work/app/.env"),
+            &roots,
+            &low_set
+        ));
+        assert!(cfg.is_path_hidden_or_low_priority(
+            Path::new("/home/u/work/_local/deps/foo.h"),
+            &roots,
+            &low_set
+        ));
+        assert!(!cfg.is_path_hidden_or_low_priority(
+            Path::new("/home/u/work/app/src/main.rs"),
+            &roots,
+            &low_set
+        ));
     }
 }

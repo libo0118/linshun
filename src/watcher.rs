@@ -63,9 +63,10 @@ impl FsWatcher {
                         .map(|s| s.as_str())
                         .collect();
                     let mut visited: HashSet<(u64, u64)> = HashSet::new();
-                    let mut queue: VecDeque<PathBuf> = roots.into_iter().collect();
+                    let mut queue: VecDeque<(PathBuf, usize)> =
+                        roots.into_iter().map(|r| (r, 0)).collect();
 
-                    while let Some(dir) = queue.pop_front() {
+                    while let Some((dir, depth)) = queue.pop_front() {
                         let cur = stats_init.watched_dirs.load(Ordering::Relaxed) as usize;
                         if cur >= budget {
                             stats_init.capped.store(true, Ordering::Relaxed);
@@ -85,7 +86,9 @@ impl FsWatcher {
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        if cfg_init.is_low_priority_path(&dir, &name, &low_names) {
+                        if (depth > 0 && name.starts_with('.') && name.len() > 1)
+                            || cfg_init.is_low_priority_path(&dir, &name, &low_names)
+                        {
                             continue;
                         }
                         let watch_res = w_init
@@ -115,7 +118,7 @@ impl FsWatcher {
                                 let p = ent.path();
                                 if let Ok(ft) = ent.file_type() {
                                     if ft.is_dir() && !ft.is_symlink() {
-                                        queue.push_back(p);
+                                        queue.push_back((p, depth + 1));
                                     }
                                 }
                             }
@@ -211,7 +214,9 @@ fn watch_and_ingest_new_dir(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        if cfg.is_low_priority_path(&dir, &name, low_names) {
+        if (name.starts_with('.') && name.len() > 1)
+            || cfg.is_low_priority_path(&dir, &name, low_names)
+        {
             continue;
         }
         if (stats.watched_dirs.load(Ordering::Relaxed) as usize) < budget {
